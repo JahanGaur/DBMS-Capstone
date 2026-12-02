@@ -36,11 +36,11 @@ Open the Vite URL printed in the terminal (normally `http://localhost:5173`). Th
 Create two Vercel projects from the same Git repository:
 
 1. Frontend project **Root Directory**: `frontend`. Add `VITE_API_URL=https://YOUR-BACKEND.vercel.app/api` as an environment variable, then deploy.
-2. Backend project **Root Directory**: `backend`. Add `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME=digital_library`, `FRONTEND_URL=https://YOUR-FRONTEND.vercel.app`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and a private random `AUTH_SECRET` of at least 32 characters. Use a comma-separated `FRONTEND_URL` value if you need to allow more than one frontend origin. Import `backend/database/schema.sql` into the MySQL server reachable from Vercel. Deploy.
+2. Backend project **Root Directory**: `backend`. Add `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME=digital_library`, `FRONTEND_URL=https://YOUR-FRONTEND.vercel.app`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and a private random `AUTH_SECRET` of at least 32 characters. Set `DEMO_MODE=true` to enable the read-only demo button. Use a comma-separated `FRONTEND_URL` value if you need to allow more than one frontend origin. Import `backend/database/schema.sql` into the MySQL server reachable from Vercel. Deploy.
 
 Use a MySQL server with a public/TLS connection or a managed MySQL provider reachable by Vercel functions. A MySQL server installed only on your own computer is not reachable by a deployed Vercel API. Never put MySQL credentials in frontend environment variables. After deploying, redeploy the frontend if its API URL changes.
 
-The backend also supports local development with `npm run dev` (requires Vercel CLI). Sign in using the admin email/password from `.env`. API routes are under `/api`: `/health`, `/auth/login`, `/dashboard`, `/books`, `/members`, `/loans`, `/loans/issue`, `/loans/:id/return`, `/reservations`, `/fines`, and `/reports`. Data routes require a signed, eight-hour administrator session.
+The backend also supports local development with `npm run dev` (requires Vercel CLI). Sign in using the admin email/password from `.env`, or enable `DEMO_MODE=true` for read-only demo access. Set `DEMO_MODE=true` in Vercel to enable the login page's demo button. API routes are under `/api`: `/health`, `/auth/login`, `/auth/demo`, `/dashboard`, `/books`, `/members`, `/loans`, `/loans/issue`, `/loans/:id/return`, `/reservations`, `/fines`, and `/reports`. Data routes require a signed, eight-hour administrator session; demo sessions cannot change records.
 
 ## Project scope
 

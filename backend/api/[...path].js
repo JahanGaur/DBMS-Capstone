@@ -31,6 +31,18 @@ const bodyOf = async req => {
   try { return JSON.parse(req.body); } catch { throw fail(400, 'Request body must be valid JSON.'); }
 };
 const send = (res, status, data) => res.status(status).json(data);
+function demoSafe(rows) {
+  return rows.map(row => {
+    const safe = { ...row };
+    if ('first_name' in safe) safe.first_name = 'Demo';
+    if ('last_name' in safe) safe.last_name = `Reader ${safe.id}`;
+    if ('member_name' in safe) safe.member_name = 'Demo reader';
+    if ('member_number' in safe) safe.member_number = `DEMO-${safe.member_id || safe.id || 'READER'}`;
+    if ('email' in safe) safe.email = 'hidden in demo mode';
+    if ('phone' in safe) safe.phone = null;
+    return safe;
+  });
+}
 const b64 = value => Buffer.from(value).toString('base64url');
 function normalizeOrigin(value) {
   try {
@@ -39,23 +51,23 @@ function normalizeOrigin(value) {
     return parsed.origin;
   } catch { return null; }
 }
-function issueToken(email) {
-  const payload=b64(JSON.stringify({sub:email,exp:Math.floor(Date.now()/1000)+8*60*60}));
+function issueToken(email, role = 'admin') {
+  const payload=b64(JSON.stringify({sub:email,role,exp:Math.floor(Date.now()/1000)+8*60*60}));
   const unsigned=`v1.${payload}`;
   return `${unsigned}.${crypto.createHmac('sha256',process.env.AUTH_SECRET).update(unsigned).digest('base64url')}`;
 }
-function tokenValid(token) {
-  if(!process.env.AUTH_SECRET||!token)return false;
-  const parts=token.split('.');if(parts.length!==3||parts[0]!=='v1')return false;
+function readToken(token) {
+  if(!process.env.AUTH_SECRET||!token)return null;
+  const parts=token.split('.');if(parts.length!==3||parts[0]!=='v1')return null;
   const unsigned=`${parts[0]}.${parts[1]}`;
   const expected=crypto.createHmac('sha256',process.env.AUTH_SECRET).update(unsigned).digest();
-  let supplied;try{supplied=Buffer.from(parts[2],'base64url');}catch{return false;}
-  if(supplied.length!==expected.length||!crypto.timingSafeEqual(supplied,expected))return false;
-  try{const payload=JSON.parse(Buffer.from(parts[1],'base64url').toString());return typeof payload.sub==='string'&&payload.exp>Date.now()/1000&&payload.sub.toLowerCase()===String(process.env.ADMIN_EMAIL||'').toLowerCase();}catch{return false;}
+  let supplied;try{supplied=Buffer.from(parts[2],'base64url');}catch{return null;}
+  if(supplied.length!==expected.length||!crypto.timingSafeEqual(supplied,expected))return null;
+  try{const payload=JSON.parse(Buffer.from(parts[1],'base64url').toString());return typeof payload.sub==='string'&&payload.exp>Date.now()/1000&&payload.sub.toLowerCase()===String(process.env.ADMIN_EMAIL||'').toLowerCase()&&['admin','demo'].includes(payload.role)?payload:null;}catch{return null;}
 }
 const asyncRoute = fn => async (req, res) => { try { await fn(req, res); } catch (err) { console.error(err); send(res, err.status || (err.code === 'ER_DUP_ENTRY' ? 409 : 500), { error: err.status ? err.message : err.code === 'ER_DUP_ENTRY' ? 'That record already exists.' : 'The request could not be completed.' }); } };
 
-async function dashboard() {
+async function dashboard(isDemo = false) {
   const [counts, active, overdue, popular, recent, activity] = await Promise.all([
     one(`SELECT (SELECT COUNT(*) FROM books WHERE is_active=1) titles,
       (SELECT COUNT(*) FROM book_copies) copies,
@@ -78,7 +90,7 @@ async function dashboard() {
       WHERE issued_at>=DATE_SUB(CURDATE(),INTERVAL 6 MONTH) GROUP BY YEAR(issued_at),MONTH(issued_at),DATE_FORMAT(issued_at,'%b %Y')
       ORDER BY YEAR(MIN(issued_at)),MONTH(MIN(issued_at))`)
   ]);
-  return { stats: counts, activeLoans: active, overdueCount: overdue.count, popularBooks: popular, recentLoans: recent, monthlyActivity: activity };
+  return { stats: counts, activeLoans: isDemo ? demoSafe(active) : active, overdueCount: overdue.count, popularBooks: popular, recentLoans: isDemo ? demoSafe(recent) : recent, monthlyActivity: activity };
 }
 
 module.exports = asyncRoute(async (req, res) => {
@@ -106,13 +118,21 @@ module.exports = asyncRoute(async (req, res) => {
     if(!expectedEmail||!process.env.ADMIN_PASSWORD||process.env.ADMIN_PASSWORD.length<12||!process.env.AUTH_SECRET||process.env.AUTH_SECRET.length<32)throw fail(503,'Set an administrator password of at least 12 characters and an AUTH_SECRET of at least 32 characters.');
     const passwordMatch=crypto.timingSafeEqual(crypto.createHash('sha256').update(password).digest(),crypto.createHash('sha256').update(process.env.ADMIN_PASSWORD).digest());
     if(email!==expectedEmail||!passwordMatch)throw fail(401,'Email or password is incorrect.');
-    return send(res,200,{token:issueToken(expectedEmail),expires_in:28800});
+    return send(res,200,{token:issueToken(expectedEmail),role:'admin',expires_in:28800});
   }
-  if(path!=='/api/health'&&!tokenValid(String(req.headers.authorization||'').replace(/^Bearer\s+/i,'')))throw fail(401,'Sign in to continue.');
+  if(path==='/api/auth/demo'&&method==='POST'){
+    if(String(process.env.DEMO_MODE||'').toLowerCase()!=='true')throw fail(403,'Demo access is disabled. Set DEMO_MODE=true in the backend environment.');
+    const email=String(process.env.ADMIN_EMAIL||'').trim().toLowerCase();
+    if(!email||!process.env.AUTH_SECRET||process.env.AUTH_SECRET.length<32)throw fail(503,'Configure ADMIN_EMAIL and a private AUTH_SECRET of at least 32 characters first.');
+    return send(res,200,{token:issueToken(email,'demo'),role:'demo',expires_in:28800});
+  }
+  const session=path==='/api/health'&&method==='GET'?null:readToken(String(req.headers.authorization||'').replace(/^Bearer\s+/i,''));
+  if(path!=='/api/health'&&!session)throw fail(401,'Sign in to continue.');
+  if(session?.role==='demo'&&method!=='GET')throw fail(403,'Demo access is read-only. Sign in as an administrator to make changes.');
   if (path === '/api/health' && method === 'GET') {
     await one('SELECT 1 ok'); return send(res, 200, { ok: true, database: process.env.DB_NAME || 'digital_library' });
   }
-  if (path === '/api/dashboard' && method === 'GET') return send(res, 200, await dashboard());
+  if (path === '/api/dashboard' && method === 'GET') return send(res, 200, await dashboard(session?.role === 'demo'));
   if (path === '/api/books' && method === 'GET') {
     const q = String(req.query?.q || '').trim(); const cat = Number(req.query?.category || 0);
     const books = await run(`SELECT b.id,b.isbn,b.title,b.description,b.published_year,b.cover_url,
@@ -156,10 +176,10 @@ module.exports = asyncRoute(async (req, res) => {
   }
   if (path === '/api/categories' && method === 'GET') return send(res,200,await run('SELECT id,name FROM categories ORDER BY name'));
   if (path === '/api/members' && method === 'GET') {
-    const q=String(req.query?.q||'').trim(); return send(res,200,await run(`SELECT m.id,m.member_number,m.first_name,m.last_name,m.email,m.phone,m.joined_at,m.status,
+    const q=String(req.query?.q||'').trim(); const members=await run(`SELECT m.id,m.member_number,m.first_name,m.last_name,m.email,m.phone,m.joined_at,m.status,
       COUNT(DISTINCT CASE WHEN l.status='borrowed' THEN l.id END) active_loans FROM members m LEFT JOIN loans l ON l.member_id=m.id
       WHERE (?='' OR CONCAT(m.first_name,' ',m.last_name) LIKE CONCAT('%',?,'%') OR m.member_number LIKE CONCAT('%',?,'%') OR m.email LIKE CONCAT('%',?,'%'))
-      GROUP BY m.id ORDER BY m.created_at DESC`,[q,q,q,q]));
+      GROUP BY m.id ORDER BY m.created_at DESC`,[q,q,q,q]); return send(res,200,session?.role==='demo'?demoSafe(members):members);
   }
   if (path === '/api/members' && method === 'POST') {
     const d=await bodyOf(req); const first=required(d.first_name,'First name',80),last=required(d.last_name,'Last name',80),email=required(d.email,'Email',190);
@@ -170,12 +190,12 @@ module.exports = asyncRoute(async (req, res) => {
   }
   if (path === '/api/loans' && method === 'GET') {
     const status=String(req.query?.status||'all'); const q=String(req.query?.q||'').trim();
-    return send(res,200,await run(`SELECT l.id,l.issued_at,l.due_at,l.returned_at,l.status,l.fine_amount,m.id member_id,m.member_number,
+    const loans=await run(`SELECT l.id,l.issued_at,l.due_at,l.returned_at,l.status,l.fine_amount,m.id member_id,m.member_number,
       CONCAT(m.first_name,' ',m.last_name) member_name,b.title,b.isbn,bc.accession_number,
       GREATEST(DATEDIFF(IF(l.status='borrowed',CURDATE(),l.returned_at),l.due_at),0) overdue_days
       FROM loans l JOIN members m ON m.id=l.member_id JOIN book_copies bc ON bc.id=l.copy_id JOIN books b ON b.id=bc.book_id
       WHERE (?='all' OR l.status=?) AND (?='' OR CONCAT(m.first_name,' ',m.last_name) LIKE CONCAT('%',?,'%') OR b.title LIKE CONCAT('%',?,'%') OR m.member_number LIKE CONCAT('%',?,'%'))
-      ORDER BY CASE WHEN l.status='borrowed' THEN 0 ELSE 1 END,l.due_at DESC LIMIT 200`,[status,status,q,q,q,q]));
+      ORDER BY CASE WHEN l.status='borrowed' THEN 0 ELSE 1 END,l.due_at DESC LIMIT 200`,[status,status,q,q,q,q]); return send(res,200,session?.role==='demo'?demoSafe(loans):loans);
   }
   if(path==='/api/loans/issue'&&method==='POST'){
     const d=await bodyOf(req),memberId=number(d.member_id,'Member'),bookId=number(d.book_id,'Book'); const conn=await db().getConnection();
@@ -200,16 +220,16 @@ module.exports = asyncRoute(async (req, res) => {
       await conn.commit();return send(res,200,{message:fine?`Book returned. ₹${fine} fine recorded for ${late.days} overdue day(s).`:'Book returned on time.',fine_amount:fine});
     }catch(e){await conn.rollback();throw e;}finally{conn.release();}
   }
-  if(path==='/api/reservations'&&method==='GET')return send(res,200,await run(`SELECT r.id,r.reserved_at,r.status,b.title,m.member_number,CONCAT(m.first_name,' ',m.last_name) member_name
-    FROM reservations r JOIN books b ON b.id=r.book_id JOIN members m ON m.id=r.member_id ORDER BY r.reserved_at DESC LIMIT 200`));
+  if(path==='/api/reservations'&&method==='GET'){const rows=await run(`SELECT r.id,r.reserved_at,r.status,b.title,m.member_number,CONCAT(m.first_name,' ',m.last_name) member_name
+    FROM reservations r JOIN books b ON b.id=r.book_id JOIN members m ON m.id=r.member_id ORDER BY r.reserved_at DESC LIMIT 200`);return send(res,200,session?.role==='demo'?demoSafe(rows):rows);}
   if(path==='/api/reservations'&&method==='POST'){
     const d=await bodyOf(req); const r=await run('INSERT INTO reservations(member_id,book_id) VALUES(?,?)',[number(d.member_id,'Member'),number(d.book_id,'Book')]);return send(res,201,{id:r.insertId,message:'Reservation added.'});
   }
   const resMatch=path.match(/^\/api\/reservations\/(\d+)\/cancel$/);
   if(resMatch&&method==='POST'){const r=await run("UPDATE reservations SET status='cancelled' WHERE id=? AND status='active'",[number(resMatch[1],'Reservation')]);if(!r.affectedRows)throw fail(404,'Active reservation not found.');return send(res,200,{message:'Reservation cancelled.'});}
-  if(path==='/api/fines'&&method==='GET')return send(res,200,await run(`SELECT f.id,f.amount,f.paid_amount,f.status,f.created_at,CONCAT(m.first_name,' ',m.last_name) member_name,
+  if(path==='/api/fines'&&method==='GET'){const rows=await run(`SELECT f.id,f.amount,f.paid_amount,f.status,f.created_at,CONCAT(m.first_name,' ',m.last_name) member_name,
     m.member_number,b.title FROM fines f JOIN loans l ON l.id=f.loan_id JOIN members m ON m.id=l.member_id
-    JOIN book_copies c ON c.id=l.copy_id JOIN books b ON b.id=c.book_id ORDER BY f.created_at DESC`));
+    JOIN book_copies c ON c.id=l.copy_id JOIN books b ON b.id=c.book_id ORDER BY f.created_at DESC`);return send(res,200,session?.role==='demo'?demoSafe(rows):rows);}
   const pay=path.match(/^\/api\/fines\/(\d+)\/pay$/);
   if(pay&&method==='POST'){
     const d=await bodyOf(req),id=number(pay[1],'Fine ID'),conn=await db().getConnection();
@@ -225,7 +245,7 @@ module.exports = asyncRoute(async (req, res) => {
       run(`SELECT DATE_FORMAT(issued_at,'%Y-%m') month,COUNT(*) issues FROM loans WHERE issued_at>=DATE_SUB(CURDATE(),INTERVAL 12 MONTH) GROUP BY DATE_FORMAT(issued_at,'%Y-%m') ORDER BY month`),
       run(`SELECT m.member_number,CONCAT(m.first_name,' ',m.last_name) member_name,b.title,l.due_at,DATEDIFF(CURDATE(),l.due_at) overdue_days FROM loans l JOIN members m ON m.id=l.member_id JOIN book_copies cp ON cp.id=l.copy_id JOIN books b ON b.id=cp.book_id WHERE l.status='borrowed' AND l.due_at<CURDATE() ORDER BY l.due_at`),
       run(`SELECT m.member_number,CONCAT(m.first_name,' ',m.last_name) member_name,COUNT(l.id) total_borrows FROM loans l JOIN members m ON m.id=l.member_id GROUP BY m.id ORDER BY total_borrows DESC LIMIT 5`)
-    ]);return send(res,200,{overview,byCategory,byMonth,overdueList,topMembers});
+    ]);return send(res,200,{overview,byCategory,byMonth,overdueList:session?.role==='demo'?demoSafe(overdueList):overdueList,topMembers:session?.role==='demo'?demoSafe(topMembers):topMembers});
   }
   return send(res,404,{error:'Endpoint not found.'});
 });
