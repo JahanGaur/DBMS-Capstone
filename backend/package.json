@@ -1,0 +1,8 @@
+{
+  "name": "shelfwise-library-api",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "dev": "vercel dev --listen 3001", "start": "vercel dev --listen 3001" },
+  "dependencies": { "mysql2": "^3.14.1" },
+  "devDependencies": { "vercel": "^41.7.8" }
+}
